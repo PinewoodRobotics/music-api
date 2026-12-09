@@ -261,7 +261,7 @@ oauth_config:
     - https://music.example.org/auth/slack/callback
   scopes:
     user: [openid, profile, email]
-    bot: [users:read, chat:write, commands, links:read, links:write]
+    bot: [users:read, chat:write, commands, files:write, links:read, links:write]
 settings:
   event_subscriptions:
     request_url: https://music.example.org/slack/events

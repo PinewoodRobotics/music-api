@@ -805,6 +805,68 @@ class AirPlayTest(unittest.TestCase):
         self.assertEqual(len(self.calls(bot, "chat.postMessage")), 2)
         self.assertIn("One &lt;More&gt; Time", json.dumps(self.calls(bot, "chat.postMessage")[-1]["blocks"]))
 
+    def test_uploads_airplay_art_to_slack_and_reuses_cached_file_id(self):
+        bot = make()
+        jpg = b"\xff\xd8\xff\xe0" + b"x" * 20
+        bot.airplay_art = lambda key: (jpg, "image/jpeg") if key == "abcabcabcabc" else None
+        forms, uploads = [], []
+        bot.http_form = lambda url, params, token=None: (
+            forms.append((url, params)) or (200, {"ok": True, "upload_url": "https://files.slack.com/up/1", "file_id": "F123"}, {})
+        )
+        bot.http_upload = lambda url, data, ctype: (uploads.append((url, data, ctype)) or 200)
+        self.feed(bot, AIR_ART)
+        self.feed(bot, AIR_ART, dt=sb.SETTLE)
+        self.assertEqual(len(forms), 1)
+        self.assertEqual(forms[0][1], {"filename": "abcabcabcabc.jpg", "length": str(len(jpg))})
+        self.assertEqual(uploads, [("https://files.slack.com/up/1", jpg, "image/jpeg")])
+        self.assertEqual(len(self.calls(bot, "files.completeUploadExternal")), 1)
+        posted = self.calls(bot, "chat.postMessage")[0]["blocks"]
+        self.assertEqual(posted[0]["accessory"]["slack_file"], {"id": "F123"})
+        self.assertNotIn("image_url", posted[0]["accessory"])
+        # Collapsing to Played keeps slack_file and does not re-upload
+        self.feed(bot, dict(AIR_ART, name="Arabesque"), dt=sb.REUSE + 1)
+        self.feed(bot, dict(AIR_ART, name="Arabesque"), dt=sb.SETTLE)
+        self.assertEqual(len(forms), 1)
+        played = self.calls(bot, "chat.update")[-1]["blocks"]
+        self.assertEqual(played[0]["elements"][0]["slack_file"], {"id": "F123"})
+
+    def test_missing_files_write_scope_falls_back_without_pausing_feed(self):
+        bot = make()
+        bot.airplay_art = lambda key: (b"\x89PNG\r\n\x1a\n123", "image/png")
+        forms = []
+        bot.http_form = lambda url, params, token=None: (
+            forms.append(params) or (200, {"ok": False, "error": "missing_scope"}, {})
+        )
+        self.feed(bot, AIR_ART)
+        self.feed(bot, AIR_ART, dt=sb.SETTLE)
+        self.assertTrue(bot.art_upload_disabled)
+        self.assertEqual(bot.pause_until, 0)
+        posted = self.calls(bot, "chat.postMessage")[0]["blocks"]
+        self.assertEqual(posted[0]["accessory"]["image_url"], "https://music.pinewoodrobotics.org/airplay-art/abcabcabcabc")
+        # Subsequent song does not call getUploadURLExternal again
+        nxt = dict(AIR_ART, name="Arabesque", artwork="/api/airplay/artwork?v=defdefdefdef")
+        self.feed(bot, nxt, dt=sb.REUSE + 1)
+        self.feed(bot, nxt, dt=sb.SETTLE)
+        self.assertEqual(len(forms), 1)
+
+    def test_chat_post_failure_with_slack_file_retries_with_image_url(self):
+        bot = make()
+        bot.airplay_art = lambda key: (b"\xff\xd8\xff\xe0abc", "image/jpeg")
+        bot.http_form = lambda url, params, token=None: (200, {"ok": True, "upload_url": "https://files.slack.com/up/1", "file_id": "F999"}, {})
+        bot.http_upload = lambda url, data, ctype: 200
+        def fake_http(url, payload, token=None):
+            bot.sent.append((url, payload))
+            if url.endswith("chat.postMessage") and "slack_file" in json.dumps(payload):
+                return 200, {"ok": False, "error": "invalid_blocks"}, {}
+            return 200, {"ok": True, "ts": "1.1"}, {}
+        bot.http = fake_http
+        self.feed(bot, AIR_ART)
+        self.feed(bot, AIR_ART, dt=sb.SETTLE)
+        posts = self.calls(bot, "chat.postMessage")
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(posts[0]["blocks"][0]["accessory"]["slack_file"], {"id": "F999"})
+        self.assertEqual(posts[1]["blocks"][0]["accessory"]["image_url"], "https://music.pinewoodrobotics.org/airplay-art/abcabcabcabc")
+
 
 if __name__ == "__main__":
     unittest.main()

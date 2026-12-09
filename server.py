@@ -1737,7 +1737,8 @@ def main():
         threading.Thread(target=soloist.loop, daemon=True).start()
     qcfg = quiet_hours.settings(a.data_dir, a.quiet_hours)
     quiet = quiet_hours.QuietHours(qcfg["window"], os.path.join(a.data_dir, quiet_hours.STATE_FILE), grace=qcfg["grace"])
-    airplay = airplay_mod.AirPlay(a.airplay_pipe, state_path=os.path.join(a.data_dir, "airplay-sender.json"))
+    airplay = airplay_mod.AirPlay(a.airplay_pipe, state_path=os.path.join(a.data_dir, "airplay-sender.json"),
+                                  art_dir=os.path.join(a.data_dir, "airplay-art"))
     guard = Guard(player, quiet, airplay, enforce=lambda locked: quiet_hours.enforce(locked, a.data_dir),
                   receiver=quiet_hours.receiver, remote=airplay_mod.remote,
                   resume_path=os.path.join(a.data_dir, "airplay-resume"))
@@ -1751,7 +1752,8 @@ def main():
     bot = slack_bot.from_env(slack, player, api, credits, resolve=lambda url: links.resolve(api, url),
                              importer=lambda url, user: app_playlists.import_link(api, user, url),
                              add_album=lambda url, user: library.add_album(api, user, url),
-                             state_path=os.path.join(a.data_dir, "slack-feed.json"), activity=activity)
+                             state_path=os.path.join(a.data_dir, "slack-feed.json"), activity=activity,
+                             airplay_art=airplay.artwork_by_hash)
     bot.ban_for = bans.ban_for
     bot.start()
 
