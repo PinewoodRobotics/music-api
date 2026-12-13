@@ -82,6 +82,8 @@ def subtitle(t):
 
 
 AIRPLAY_ART = re.compile(r"/api/airplay/artwork\?v=([0-9a-f]{12})$")
+ART_EXTS = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif"}
+ART_FILES_CAP = 256
 
 
 def airplay_credit(st):
@@ -94,7 +96,8 @@ def airplay_track(st, remote):
     if not (t and art and t.get("name") and t.get("type") == "airplay" and artists_of(t)):
         return None
     ident = "\x1f".join([t["name"], artists_of(t), (t.get("album") or {}).get("name") or ""])
-    return {**t, "uri": "airplay:" + ident, "artwork": f"{remote.rstrip('/')}/airplay-art/{art.group(1)}"}
+    return {**t, "uri": "airplay:" + ident, "artwork": f"{remote.rstrip('/')}/airplay-art/{art.group(1)}",
+            "artwork_hash": art.group(1)}
 
 
 def verify_signature(secret, timestamp, signature, body, now=None):
@@ -137,11 +140,21 @@ def button(text, action_id, value=None, style=None, url=None):
     return b
 
 
+def image_element(t):
+    alt = t.get("name") or "cover"
+    if t.get("artwork_file"):
+        return {"type": "image", "slack_file": {"id": t["artwork_file"]}, "alt_text": alt}
+    if t.get("artwork"):
+        return {"type": "image", "image_url": t["artwork"], "alt_text": alt}
+    return None
+
+
 def card(t, accessory=True, by=None):
     text = f"*{title_link(t)}*\n{subtitle(t)}" + (f"\n{who(by)}" if by and by.get("name") else "")
     block = {"type": "section", "text": {"type": "mrkdwn", "text": text}}
-    if accessory and t.get("artwork"):
-        block["accessory"] = {"type": "image", "image_url": t["artwork"], "alt_text": t.get("name") or "cover"}
+    img = image_element(t) if accessory else None
+    if img:
+        block["accessory"] = img
     return block
 
 
@@ -179,7 +192,8 @@ def played_blocks(t, credit=None, skipped_by=None):
     by = f" · {who(credit['by'])}" if credit and (credit.get("by") or {}).get("name") else ""
     skip = f" · skipped by {who(skipped_by)}" if skipped_by and skipped_by.get("name") else ""
     text = f"Played · *{title_link(t)}* - {esc(artists_of(t))}{by}{skip}"
-    els = [{"type": "image", "image_url": t["artwork"], "alt_text": t.get("name") or "cover"}] if t.get("artwork") else []
+    img = image_element(t)
+    els = [img] if img else []
     return [{"type": "context", "elements": els + [{"type": "mrkdwn", "text": text}]}]
 
 
@@ -322,7 +336,7 @@ def reply_card(r, idx, poster):
 class SlackBot:
     def __init__(self, slack, player, api, credits, signing_secret, channel=DEFAULT_CHANNEL, team=DEFAULT_TEAM,
                  remote=DEFAULT_REMOTE, resolve=None, importer=None, state_path=None, activity=None, add_album=None,
-                 playlist_importer=None):
+                 playlist_importer=None, airplay_art=None):
         self.slack, self.player, self.api, self.credits = slack, player, api, credits
         self.token = slack.bot_token
         self.secret, self.channel, self.team, self.remote = signing_secret, channel, team, remote
@@ -330,6 +344,9 @@ class SlackBot:
         self.importer = importer
         self.add_album = add_album
         self._playlist_importer = playlist_importer
+        self.airplay_art = airplay_art
+        self.art_files = {}
+        self.art_upload_disabled = False
         self.cards, self.card_lock = {}, threading.Lock()
         self.replied, self.bot_user = set(), None
         self.activity = activity
@@ -394,6 +411,92 @@ class SlackBot:
             return status, json.loads(raw or b"{}"), hdrs
         except ValueError:
             return status, {"error": raw[:100].decode("utf-8", "replace")}, hdrs
+
+    def http_form(self, url, params, token=None):
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        req = urllib.request.Request(url, urllib.parse.urlencode(params).encode(), headers)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                raw, status, hdrs = r.read(), r.status, r.headers
+        except urllib.error.HTTPError as e:
+            raw, status, hdrs = e.read(), e.code, e.headers
+        except (urllib.error.URLError, OSError) as e:
+            return 0, {"error": str(e)}, {}
+        try:
+            return status, json.loads(raw or b"{}"), hdrs
+        except ValueError:
+            return status, {"error": raw[:100].decode("utf-8", "replace")}, hdrs
+
+    def http_upload(self, url, data, ctype):
+        req = urllib.request.Request(url, data, {"Content-Type": ctype})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+        except (urllib.error.URLError, OSError):
+            return 0
+
+    def upload_airplay_art(self, key, title=None):
+        if not key:
+            return None
+        if key in self.art_files:
+            return self.art_files[key]
+        if self.art_upload_disabled or not self.airplay_art or not self.token:
+            return None
+        art = self.airplay_art(key)
+        if not art:
+            return None
+        data, ctype = art
+        ext = ART_EXTS.get(ctype)
+        if not (data and ext):
+            return None
+        status, res, _ = self.http_form(f"{API}/files.getUploadURLExternal",
+                                        {"filename": f"{key}{ext}", "length": str(len(data))}, self.token)
+        if status != 200 or not res.get("ok"):
+            err = res.get("error") or f"HTTP {status}"
+            if err == "missing_scope":
+                self.art_upload_disabled = True
+                self._warn(("art_upload", err), "AirPlay art upload needs the files:write bot scope; falling back to /airplay-art/")
+            else:
+                self._warn(("art_upload", err), f"files.getUploadURLExternal failed: {err}")
+                if status == 200:
+                    self._cache_art_file(key, None)
+            return None
+        upload_url, file_id = res.get("upload_url"), res.get("file_id")
+        if not (upload_url and file_id):
+            return None
+        up_status = self.http_upload(upload_url, data, ctype)
+        if not (200 <= up_status < 300):
+            self._warn(("art_upload_put", up_status), f"AirPlay art upload failed: HTTP {up_status}")
+            if 400 <= up_status < 500 and up_status != 429:
+                self._cache_art_file(key, None)
+            return None
+        status, res, _ = self.http(f"{API}/files.completeUploadExternal",
+                                   {"files": [{"id": file_id, "title": title or key}]}, self.token)
+        if status != 200 or not res.get("ok"):
+            err = res.get("error") or f"HTTP {status}"
+            if err == "missing_scope":
+                self.art_upload_disabled = True
+            elif status == 200:
+                self._cache_art_file(key, None)
+            self._warn(("art_complete", err), f"files.completeUploadExternal failed: {err}")
+            return None
+        self._cache_art_file(key, file_id)
+        return file_id
+
+    def _cache_art_file(self, key, file_id):
+        self.art_files[key] = file_id
+        while len(self.art_files) > ART_FILES_CAP:
+            self.art_files.pop(next(iter(self.art_files)))
+
+    def _with_airplay_art(self, t):
+        if not t or t.get("type") != "airplay" or t.get("artwork_file"):
+            return t
+        fid = self.upload_airplay_art(t.get("artwork_hash"), t.get("name"))
+        return {**t, "artwork_file": fid} if fid else t
 
     def _warn(self, key, msg):
         if key not in self.warned:
@@ -903,17 +1006,30 @@ class SlackBot:
             self.rotate(t, now)
         elif cur and cur["uri"] == uri:
             if airplay:
+                if t.get("artwork_hash") == cur["track"].get("artwork_hash"):
+                    if cur["track"].get("artwork_file"):
+                        t = {**t, "artwork_file": cur["track"]["artwork_file"]}
+                else:
+                    t = self._with_airplay_art(t)
                 cur["track"] = t
                 cur["credit"] = airplay_credit(self.st)
             self.refresh(cur, playing, now)
 
+    def _send_feed(self, method, cur, text, blocks_fn, **extra):
+        res = self.call(method, channel=self.channel, text=text, blocks=blocks_fn(cur), **extra)
+        if not res and cur["track"].get("artwork_file"):
+            fallback = {**cur, "track": {k: v for k, v in cur["track"].items() if k != "artwork_file"}}
+            res = self.call(method, channel=self.channel, text=text, blocks=blocks_fn(fallback), **extra)
+        return res
+
     def finish(self, cur):
         skip = self.st.get("skip") or {}
         skipped_by = skip.get("by") if skip.get("from") == cur["uri"] else None
-        self.call("chat.update", channel=self.channel, ts=cur["ts"], text=f"Played: {cur['track'].get('name')}",
-                  blocks=played_blocks(cur["track"], cur.get("credit"), skipped_by))
+        self._send_feed("chat.update", cur, f"Played: {cur['track'].get('name')}",
+                        lambda c: played_blocks(c["track"], c.get("credit"), skipped_by), ts=cur["ts"])
 
     def rotate(self, t, now):
+        t = self._with_airplay_art(t)
         if self.st.get("source") == "airplay":
             up, credit = [], airplay_credit(self.st)
         else:
@@ -927,16 +1043,15 @@ class SlackBot:
         old = self.cur
         if old and old.get("ts") and now - old.get("posted", 0) < REUSE:
             cur.update(ts=old["ts"], posted=old.get("posted", now))
-            if self.call("chat.update", channel=self.channel, ts=cur["ts"], text=now_playing_text(t),
-                         blocks=self.rendered(cur)):
+            if self._send_feed("chat.update", cur, now_playing_text(t), self.rendered, ts=cur["ts"]):
                 cur["sig"] = self.sig(cur)
             self.cur = cur
             return
         if old:
             self.finish(old)
             self.cur = None
-        res = self.call("chat.postMessage", channel=self.channel, text=now_playing_text(t),
-                        blocks=self.rendered(cur), unfurl_links=False, unfurl_media=False)
+        res = self._send_feed("chat.postMessage", cur, now_playing_text(t), self.rendered,
+                              unfurl_links=False, unfurl_media=False)
         if res:
             cur["ts"], cur["sig"] = res["ts"], self.sig(cur)
             self.cur = cur
@@ -945,7 +1060,8 @@ class SlackBot:
 
     @staticmethod
     def sig(cur):
-        return (cur["playing"], cur["track"].get("artwork"), ((cur.get("credit") or {}).get("by") or {}).get("name"),
+        return (cur["playing"], cur["track"].get("artwork"), cur["track"].get("artwork_file"),
+                ((cur.get("credit") or {}).get("by") or {}).get("name"),
                 tuple((e.get("item") or e).get("uri") for e in cur["upcoming"]))
 
     def refresh(self, cur, playing, now):
@@ -957,14 +1073,13 @@ class SlackBot:
         if self.sig(cur) == cur["sig"] or now - cur["sent"] < UPDATE_EVERY:
             return
         cur["sent"] = now
-        if self.call("chat.update", channel=self.channel, ts=cur["ts"], text=now_playing_text(cur["track"]),
-                     blocks=self.rendered(cur)):
+        if self._send_feed("chat.update", cur, now_playing_text(cur["track"]), self.rendered, ts=cur["ts"]):
             cur["sig"] = self.sig(cur)
 
 
 def from_env(slack, player, api, credits, resolve=None, importer=None, state_path=None, activity=None, add_album=None,
-             playlist_importer=None):
+             playlist_importer=None, airplay_art=None):
     return SlackBot(slack, player, api, credits, os.environ.get("SLACK_SIGNING_SECRET"),
                     os.environ.get("SLACK_MUSIC_CHANNEL") or DEFAULT_CHANNEL,
                     slack.team_id or DEFAULT_TEAM, os.environ.get("SLACK_REMOTE_URL") or DEFAULT_REMOTE,
-                    resolve, importer, state_path, activity, add_album, playlist_importer)
+                    resolve, importer, state_path, activity, add_album, playlist_importer, airplay_art)

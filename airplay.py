@@ -29,7 +29,8 @@ import urllib.parse
 
 DEFAULT_PIPE = "/tmp/shairport-sync-metadata"
 RTP_RATE = 44100
-RECENT_ART = 8
+RECENT_ART = 100
+ART_HASH = re.compile(r"^[0-9a-f]{12}$")
 END_AFTER_PEND = 15
 MAX_BUFFER = 16 << 20
 ITEM = re.compile(rb"<item><type>([0-9a-fA-F]{8})</type><code>([0-9a-fA-F]{8})</code><length>(\d+)</length>"
@@ -189,13 +190,16 @@ def image_type(data):
         return "image/png"
     if data.startswith(b"\xff\xd8"):
         return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
     return "application/octet-stream"
 
 
 class AirPlay:
-    def __init__(self, pipe=DEFAULT_PIPE, clock=time.time, probe=None, sink_probe=None, state_path=None):
+    def __init__(self, pipe=DEFAULT_PIPE, clock=time.time, probe=None, sink_probe=None, state_path=None, art_dir=None):
         self.pipe = pipe
         self.state_path = state_path
+        self.art_dir = art_dir
         self.clock = clock
         self.probe = probe or probe_dbus
         self.sink_probe = sink_probe or probe_sink
@@ -287,11 +291,10 @@ class AirPlay:
                     self.client = text or None
                     self._save_sender()
                 elif code == "PICT":
-                    self.art = (data, image_type(data), hashlib.sha1(data).hexdigest()[:12]) if data else None
-                    if self.art:
-                        self.recent_art[self.art[2]] = self.art[:2]
-                        while len(self.recent_art) > RECENT_ART:
-                            self.recent_art.popitem(last=False)
+                    if data:
+                        self._store_art(data)
+                    else:
+                        self.art = None
                 else:
                     return
             else:
@@ -375,8 +378,7 @@ class AirPlay:
                 self._progress(info["progress"], now)
             art = self._read_art(info.get("art_path"))
             if art:
-                self.art = (art, image_type(art), hashlib.sha1(art).hexdigest()[:12])
-                self.recent_art[self.art[2]] = self.art[:2]
+                self._store_art(art)
         self._fire(["start"])
         return True
 
@@ -502,13 +504,65 @@ class AirPlay:
                     "track": track, "position_ms": pos, "duration_ms": self.duration_ms,
                     "started_at": round(self.started_at) if self.started_at else None}
 
+    def _store_art(self, data):
+        ctype = image_type(data)
+        key = hashlib.sha1(data).hexdigest()[:12]
+        self.art = (data, ctype, key)
+        self.recent_art[key] = (data, ctype)
+        self.recent_art.move_to_end(key)
+        while len(self.recent_art) > RECENT_ART:
+            self.recent_art.popitem(last=False)
+        self._save_art(key, data)
+
+    def _save_art(self, key, data):
+        if not self.art_dir:
+            return
+        try:
+            os.makedirs(self.art_dir, exist_ok=True)
+            path = os.path.join(self.art_dir, key)
+            if os.path.exists(path):
+                os.utime(path, None)
+            else:
+                tmp = f"{path}.{os.getpid()}.tmp"
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, path)
+            entries = []
+            for name in os.listdir(self.art_dir):
+                if ART_HASH.match(name):
+                    p = os.path.join(self.art_dir, name)
+                    try:
+                        entries.append((os.path.getmtime(p), p))
+                    except OSError:
+                        pass
+            if len(entries) > RECENT_ART:
+                entries.sort()
+                for _, p in entries[:-RECENT_ART]:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+        except OSError as e:
+            log(f"couldn't persist AirPlay art: {e}")
+
     def artwork(self):
         with self.lock:
             return self.art[:2] if self.art and self.active else None
 
     def artwork_by_hash(self, key):
         with self.lock:
-            return self.recent_art.get(key)
+            art = self.recent_art.get(key)
+            if art or not (self.art_dir and key and ART_HASH.match(key)):
+                return art
+            data = self._read_art(os.path.join(self.art_dir, key))
+            if not data:
+                return None
+            art = (data, image_type(data))
+            self.recent_art[key] = art
+            self.recent_art.move_to_end(key)
+            while len(self.recent_art) > RECENT_ART:
+                self.recent_art.popitem(last=False)
+            return art
 
     # ---------- pipe reader ----------
 

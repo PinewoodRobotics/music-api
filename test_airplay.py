@@ -12,6 +12,7 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from unittest import mock
 
 import airplay as ap
 import quiet_hours as qh
@@ -798,6 +799,35 @@ class RoutesTest(unittest.TestCase):
         self.assertEqual((code, res["result"]["source"]), (200, None))
         code, res = self.call("GET", "/api/airplay")
         self.assertEqual(res["result"], {"active": False})
+
+
+class ArtDiskCacheTest(unittest.TestCase):
+    def test_art_survives_restart_and_rejects_bad_hash(self):
+        with tempfile.TemporaryDirectory() as d:
+            a1 = ap.AirPlay(art_dir=d)
+            a1.handle("ssnc", "pbeg", b"")
+            a1.handle("ssnc", "PICT", JPEG)
+            key = a1.art[2]
+            self.assertEqual(a1.artwork_by_hash(key), (JPEG, "image/jpeg"))
+            a2 = ap.AirPlay(art_dir=d)
+            self.assertEqual(a2.artwork_by_hash(key), (JPEG, "image/jpeg"))
+            self.assertIsNone(a2.artwork_by_hash("../etc/passwd"))
+            self.assertIsNone(a2.artwork_by_hash("000000000000"))
+
+    def test_disk_cache_prunes_oldest(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ap, "RECENT_ART", 3):
+            a = ap.AirPlay(art_dir=d)
+            keys = []
+            for i in range(5):
+                data = JPEG + bytes([i])
+                a.handle("ssnc", "PICT", data)
+                keys.append(a.art[2])
+                os.utime(os.path.join(d, a.art[2]), (1000 + i, 1000 + i))
+            a2 = ap.AirPlay(art_dir=d)
+            self.assertIsNone(a2.artwork_by_hash(keys[0]))
+            self.assertIsNone(a2.artwork_by_hash(keys[1]))
+            for k in keys[2:]:
+                self.assertIsNotNone(a2.artwork_by_hash(k))
 
 
 if __name__ == "__main__":
