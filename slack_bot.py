@@ -462,6 +462,8 @@ class SlackBot:
                 self._warn(("art_upload", err), "AirPlay art upload needs the files:write bot scope; falling back to /airplay-art/")
             else:
                 self._warn(("art_upload", err), f"files.getUploadURLExternal failed: {err}")
+                if status == 200:
+                    self._cache_art_file(key, None)
             return None
         upload_url, file_id = res.get("upload_url"), res.get("file_id")
         if not (upload_url and file_id):
@@ -469,6 +471,8 @@ class SlackBot:
         up_status = self.http_upload(upload_url, data, ctype)
         if not (200 <= up_status < 300):
             self._warn(("art_upload_put", up_status), f"AirPlay art upload failed: HTTP {up_status}")
+            if 400 <= up_status < 500 and up_status != 429:
+                self._cache_art_file(key, None)
             return None
         status, res, _ = self.http(f"{API}/files.completeUploadExternal",
                                    {"files": [{"id": file_id, "title": title or key}]}, self.token)
@@ -476,12 +480,17 @@ class SlackBot:
             err = res.get("error") or f"HTTP {status}"
             if err == "missing_scope":
                 self.art_upload_disabled = True
+            elif status == 200:
+                self._cache_art_file(key, None)
             self._warn(("art_complete", err), f"files.completeUploadExternal failed: {err}")
             return None
+        self._cache_art_file(key, file_id)
+        return file_id
+
+    def _cache_art_file(self, key, file_id):
         self.art_files[key] = file_id
         while len(self.art_files) > ART_FILES_CAP:
             self.art_files.pop(next(iter(self.art_files)))
-        return file_id
 
     def _with_airplay_art(self, t):
         if not t or t.get("type") != "airplay" or t.get("artwork_file"):
@@ -997,8 +1006,9 @@ class SlackBot:
             self.rotate(t, now)
         elif cur and cur["uri"] == uri:
             if airplay:
-                if t.get("artwork_hash") == cur["track"].get("artwork_hash") and cur["track"].get("artwork_file"):
-                    t = {**t, "artwork_file": cur["track"]["artwork_file"]}
+                if t.get("artwork_hash") == cur["track"].get("artwork_hash"):
+                    if cur["track"].get("artwork_file"):
+                        t = {**t, "artwork_file": cur["track"]["artwork_file"]}
                 else:
                     t = self._with_airplay_art(t)
                 cur["track"] = t

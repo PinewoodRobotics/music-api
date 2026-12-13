@@ -867,6 +867,21 @@ class AirPlayTest(unittest.TestCase):
         self.assertEqual(posts[0]["blocks"][0]["accessory"]["slack_file"], {"id": "F999"})
         self.assertEqual(posts[1]["blocks"][0]["accessory"]["image_url"], "https://music.pinewoodrobotics.org/airplay-art/abcabcabcabc")
 
+    def test_rejected_airplay_art_is_not_retried_every_tick(self):
+        bot = make()
+        bot.airplay_art = lambda key: (b"\xff\xd8\xff\xe0abc", "image/jpeg")
+        forms = []
+        bot.http_form = lambda url, params, token=None: (
+            forms.append(params) or (200, {"ok": False, "error": "file_too_large"}, {})
+        )
+        self.feed(bot, AIR_ART)
+        self.feed(bot, AIR_ART, dt=sb.SETTLE)
+        self.feed(bot, AIR_ART, state="paused", dt=1)
+        self.feed(bot, AIR_ART, state="paused", dt=sb.UPDATE_EVERY + 1)
+        self.assertEqual(len(forms), 1)
+        self.assertIn("https://music.pinewoodrobotics.org/airplay-art/abcabcabcabc",
+                      json.dumps(self.calls(bot, "chat.postMessage")[0]["blocks"]))
+
 
 if __name__ == "__main__":
     unittest.main()
